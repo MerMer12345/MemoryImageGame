@@ -1,6 +1,8 @@
 import pygame
 import random
 import sys
+import math
+
 from pathlib import Path
 from datetime import datetime
 from PIL import Image, ImageOps
@@ -14,6 +16,18 @@ TILE_SIZE_PERCENT = 20
 MOSAIC_COLOR = (40, 40, 40)
 BACKGROUND_COLOR = (15, 15, 15)
 TEXT_COLOR = (255, 255, 255)
+BAR_COLOR = (20, 20, 20)
+
+# Window settings
+START_FULLSCREEN = False
+
+WINDOW_WIDTH = 1100
+WINDOW_HEIGHT = 750
+
+MIN_WINDOW_WIDTH = 320
+MIN_WINDOW_HEIGHT = 240
+
+INFO_BAR_HEIGHT = 65
 
 # Automatic reveal settings
 AUTO_REVEAL_DEFAULT = False
@@ -25,13 +39,7 @@ MAX_AUTO_TILES = 100
 
 AUTO_REVEAL_INTERVAL_MS = AUTO_REVEAL_INTERVAL * 1000
 
-# Keyboard controls
-REVEAL_KEY = pygame.K_SPACE
-REVEAL_ALL_KEY = pygame.K_r
-NEXT_KEY = pygame.K_n
-TIMER_KEY = pygame.K_t
-QUIT_KEY = pygame.K_ESCAPE
-
+# Supported formats
 SUPPORTED_FORMATS = {
     ".jpg", ".jpeg", ".png", ".bmp", ".webp"
 }
@@ -53,32 +61,49 @@ IMAGE_FOLDER = APPLICATION_FOLDER / "images"
 
 pygame.init()
 
-display_info = pygame.display.Info()
-
-WINDOW_WIDTH = display_info.current_w
-WINDOW_HEIGHT = display_info.current_h
-
-screen = pygame.display.set_mode(
-    (WINDOW_WIDTH, WINDOW_HEIGHT),
-    pygame.FULLSCREEN
+desktop_width, desktop_height = (
+    pygame.display.get_desktop_sizes()[0]
 )
 
+windowed_size = (
+    min(WINDOW_WIDTH, desktop_width),
+    min(WINDOW_HEIGHT, desktop_height)
+)
+
+fullscreen = START_FULLSCREEN
+
+if fullscreen:
+    screen = pygame.display.set_mode(
+        (desktop_width, desktop_height),
+        pygame.FULLSCREEN
+    )
+else:
+    screen = pygame.display.set_mode(
+        windowed_size,
+        pygame.RESIZABLE
+    )
+
 pygame.display.set_caption("Mosaic Reveal Game")
-pygame.mouse.set_visible(False)
+
+pygame.mouse.set_visible(not fullscreen)
 
 clock = pygame.time.Clock()
-font = pygame.font.Font(None, 30)
+
+font = pygame.font.Font(None, 26)
 
 # ==========================================
-# LOAD IMAGE LIST
+# IMAGE LIST
 # ==========================================
 
 if IMAGE_FOLDER.exists():
+
     images = [
-        file for file in IMAGE_FOLDER.iterdir()
+        file
+        for file in IMAGE_FOLDER.iterdir()
         if file.is_file()
         and file.suffix.lower() in SUPPORTED_FORMATS
     ]
+
 else:
     images = []
 
@@ -86,17 +111,35 @@ random.shuffle(images)
 
 total_images = len(images)
 
+image_number = 0
+
+# Original image at its original resolution
+original_image = None
+
+# Resized image for current window
 current_image = None
 image_rect = None
+
+# Mosaic grid
+grid_columns = max(
+    1,
+    math.ceil(100 / TILE_SIZE_PERCENT)
+)
+
+grid_rows = grid_columns
+
+# Tiles are stored using grid coordinates.
+# This preserves their state during resizing.
 remaining_tiles = []
 
-image_number = 0
 fully_revealed = False
 
-# Date of current photograph
 current_photo_date = "Date unknown"
 
-# Timer settings
+# ==========================================
+# TIMER VARIABLES
+# ==========================================
+
 auto_reveal_enabled = AUTO_REVEAL_DEFAULT
 auto_reveal_tiles = AUTO_REVEAL_TILES
 
@@ -104,16 +147,15 @@ last_reveal_time = pygame.time.get_ticks()
 
 
 # ==========================================
-# READ PHOTO CAPTURE DATE
+# READ PHOTO DATE
 # ==========================================
 
 def get_photo_date(image):
 
     try:
+
         exif = image.getexif()
 
-        # DateTimeOriginal (EXIF tag 36867)
-        # Usually stored inside the EXIF subdirectory
         exif_details = exif.get_ifd(34665)
 
         date_string = (
@@ -126,11 +168,10 @@ def get_photo_date(image):
 
         if isinstance(date_string, bytes):
             date_string = date_string.decode(
-                "utf-8", errors="ignore"
+                "utf-8",
+                errors="ignore"
             )
 
-        # Standard EXIF format:
-        # YYYY:MM:DD HH:MM:SS
         date = datetime.strptime(
             date_string.strip(),
             "%Y:%m:%d %H:%M:%S"
@@ -147,8 +188,115 @@ def get_photo_date(image):
 # ==========================================
 
 def reset_timer():
+
     global last_reveal_time
+
     last_reveal_time = pygame.time.get_ticks()
+
+
+# ==========================================
+# RESIZE CURRENT IMAGE
+# ==========================================
+
+def resize_current_image():
+
+    global current_image
+    global image_rect
+
+    if original_image is None:
+        return
+
+    window_width, window_height = screen.get_size()
+
+    available_width = max(1, window_width)
+    available_height = max(
+        1,
+        window_height - INFO_BAR_HEIGHT
+    )
+
+    original_width, original_height = (
+        original_image.get_size()
+    )
+
+    # Preserve original aspect ratio
+    scale = min(
+        available_width / original_width,
+        available_height / original_height
+    )
+
+    new_width = max(
+        1,
+        round(original_width * scale)
+    )
+
+    new_height = max(
+        1,
+        round(original_height * scale)
+    )
+
+    # Always resize from the original image.
+    # This avoids accumulating quality loss.
+    current_image = pygame.transform.smoothscale(
+        original_image,
+        (new_width, new_height)
+    )
+
+    # Center in the available area below the bar
+    image_rect = current_image.get_rect(
+        center=(
+            window_width // 2,
+            INFO_BAR_HEIGHT + available_height // 2
+        )
+    )
+
+
+# ==========================================
+# GENERATE MOSAIC GRID
+# ==========================================
+
+def generate_mosaic():
+
+    global remaining_tiles
+
+    remaining_tiles = []
+
+    for row in range(grid_rows):
+
+        for column in range(grid_columns):
+
+            remaining_tiles.append(
+                (column, row)
+            )
+
+    random.shuffle(remaining_tiles)
+
+
+# ==========================================
+# GET TILE RECTANGLE
+# ==========================================
+
+def get_tile_rect(column, row):
+
+    if image_rect is None:
+        return pygame.Rect(0, 0, 0, 0)
+
+    width = image_rect.width
+    height = image_rect.height
+
+    # Calculate boundaries proportionally.
+    # This keeps the grid aligned when resizing.
+    x1 = round(column * width / grid_columns)
+    x2 = round((column + 1) * width / grid_columns)
+
+    y1 = round(row * height / grid_rows)
+    y2 = round((row + 1) * height / grid_rows)
+
+    return pygame.Rect(
+        image_rect.x + x1,
+        image_rect.y + y1,
+        x2 - x1,
+        y2 - y1
+    )
 
 
 # ==========================================
@@ -157,14 +305,16 @@ def reset_timer():
 
 def load_next_image():
 
+    global original_image
     global current_image
     global image_rect
-    global remaining_tiles
     global image_number
-    global fully_revealed
     global current_photo_date
+    global fully_revealed
+    global remaining_tiles
 
     fully_revealed = False
+
     reset_timer()
 
     while images:
@@ -172,20 +322,15 @@ def load_next_image():
         image_path = images.pop()
 
         try:
-            # Open using Pillow for EXIF support
+
             with Image.open(image_path) as pil_image:
 
-                # Read date BEFORE image transformations
                 photo_date = get_photo_date(pil_image)
 
-                # Correct EXIF orientation
                 corrected_image = ImageOps.exif_transpose(
                     pil_image
-                )
+                ).convert("RGB")
 
-                corrected_image = corrected_image.convert("RGB")
-
-                # Convert Pillow image to Pygame surface
                 image = pygame.image.fromstring(
                     corrected_image.tobytes(),
                     corrected_image.size,
@@ -193,99 +338,32 @@ def load_next_image():
                 ).convert()
 
         except (OSError, ValueError, pygame.error):
-            print(f"Could not load: {image_path}")
+
+            print(
+                f"Could not load: {image_path}"
+            )
+
             continue
 
+        original_image = image
         current_photo_date = photo_date
+
         image_number += 1
 
-        # ==================================
-        # RESIZE WITHOUT CROPPING
-        # ==================================
+        # Resize for the current window
+        resize_current_image()
 
-        original_width, original_height = image.get_size()
-
-        scale = min(
-            WINDOW_WIDTH / original_width,
-            WINDOW_HEIGHT / original_height
-        )
-
-        new_width = max(
-            1,
-            round(original_width * scale)
-        )
-
-        new_height = max(
-            1,
-            round(original_height * scale)
-        )
-
-        current_image = pygame.transform.smoothscale(
-            image,
-            (new_width, new_height)
-        )
-
-        image_rect = current_image.get_rect(
-            center=(
-                WINDOW_WIDTH // 2,
-                WINDOW_HEIGHT // 2
-            )
-        )
-
-        # ==================================
-        # CALCULATE TILE DIMENSIONS
-        # ==================================
-
-        tile_width = max(
-            1,
-            round(new_width * TILE_SIZE_PERCENT / 100)
-        )
-
-        tile_height = max(
-            1,
-            round(new_height * TILE_SIZE_PERCENT / 100)
-        )
-
-        # ==================================
-        # CREATE MOSAIC
-        # ==================================
-
-        remaining_tiles = []
-
-        for y in range(0, new_height, tile_height):
-
-            for x in range(0, new_width, tile_width):
-
-                actual_width = min(
-                    tile_width,
-                    new_width - x
-                )
-
-                actual_height = min(
-                    tile_height,
-                    new_height - y
-                )
-
-                tile = pygame.Rect(
-                    image_rect.x + x,
-                    image_rect.y + y,
-                    actual_width,
-                    actual_height
-                )
-
-                remaining_tiles.append(tile)
-
-        random.shuffle(remaining_tiles)
+        # Create a fresh mosaic
+        generate_mosaic()
 
         print(
             f"Image {image_number}/{total_images}: "
             f"{image_path.name}"
         )
 
-        print(f"Date taken: {current_photo_date}")
-
         return True
 
+    original_image = None
     current_image = None
     image_rect = None
     remaining_tiles = []
@@ -294,7 +372,7 @@ def load_next_image():
 
 
 # ==========================================
-# REVEAL ONE TILE MANUALLY
+# REVEAL MANUALLY
 # ==========================================
 
 def reveal_tile():
@@ -302,7 +380,8 @@ def reveal_tile():
     if current_image is None:
         return
 
-    # SPACE after full reveal opens next image
+    # Space after complete reveal:
+    # load next image
     if fully_revealed:
         load_next_image()
         return
@@ -310,32 +389,39 @@ def reveal_tile():
     if remaining_tiles:
 
         remaining_tiles.pop()
+
         reset_timer()
 
-        # Keep existing manual reveal behavior
+        # Keep fully revealed image visible
         if not remaining_tiles:
-            load_next_image()
+            set_fully_revealed()
 
 
 # ==========================================
-# REVEAL ENTIRE IMAGE
+# COMPLETE IMAGE REVEAL
 # ==========================================
 
-def reveal_entire_image():
+def set_fully_revealed():
 
     global fully_revealed
 
-    if current_image is None:
-        return
-
     remaining_tiles.clear()
+
     fully_revealed = True
 
     reset_timer()
 
 
+def reveal_entire_image():
+
+    if current_image is None:
+        return
+
+    set_fully_revealed()
+
+
 # ==========================================
-# TOGGLE AUTOMATIC REVEAL
+# TIMER CONTROLS
 # ==========================================
 
 def toggle_auto_reveal():
@@ -343,12 +429,9 @@ def toggle_auto_reveal():
     global auto_reveal_enabled
 
     auto_reveal_enabled = not auto_reveal_enabled
+
     reset_timer()
 
-
-# ==========================================
-# ADJUST AUTOMATIC TILE COUNT
-# ==========================================
 
 def adjust_auto_tiles(amount):
 
@@ -364,12 +447,10 @@ def adjust_auto_tiles(amount):
 
 
 # ==========================================
-# UPDATE AUTOMATIC REVEAL
+# AUTOMATIC REVEAL
 # ==========================================
 
 def update_auto_reveal():
-
-    global fully_revealed
 
     if not auto_reveal_enabled:
         return
@@ -396,14 +477,13 @@ def update_auto_reveal():
 
         reset_timer()
 
-        # Auto reveal stops at the complete image.
-        # It does NOT automatically skip.
+        # Do not automatically skip the image
         if not remaining_tiles:
-            fully_revealed = True
+            set_fully_revealed()
 
 
 # ==========================================
-# GET TIMER COUNTDOWN
+# TIMER COUNTDOWN
 # ==========================================
 
 def get_timer_countdown():
@@ -417,9 +497,10 @@ def get_timer_countdown():
     if current_image is None:
         return "OFF"
 
-    current_time = pygame.time.get_ticks()
-
-    elapsed = current_time - last_reveal_time
+    elapsed = (
+        pygame.time.get_ticks()
+        - last_reveal_time
+    )
 
     remaining_ms = max(
         0,
@@ -434,10 +515,81 @@ def get_timer_countdown():
 
 
 # ==========================================
-# DRAW SCREEN
+# FULLSCREEN TOGGLE
+# ==========================================
+
+def toggle_fullscreen():
+
+    global screen
+    global fullscreen
+    global windowed_size
+
+    if fullscreen:
+
+        fullscreen = False
+
+        screen = pygame.display.set_mode(
+            windowed_size,
+            pygame.RESIZABLE
+        )
+
+        pygame.mouse.set_visible(True)
+
+    else:
+
+        # Remember the current window dimensions
+        windowed_size = screen.get_size()
+
+        fullscreen = True
+
+        screen = pygame.display.set_mode(
+            (desktop_width, desktop_height),
+            pygame.FULLSCREEN
+        )
+
+        pygame.mouse.set_visible(False)
+
+    # Resize image but preserve revealed tiles
+    resize_current_image()
+
+
+# ==========================================
+# FIT TEXT TO WINDOW
+# ==========================================
+
+def draw_fitted_text(text, x, y, max_width):
+
+    if max_width <= 0:
+        return
+
+    displayed_text = text
+
+    # Shorten text when the window is narrow
+    while (
+        displayed_text
+        and font.size(displayed_text)[0] > max_width
+    ):
+        displayed_text = displayed_text[:-1]
+
+    if displayed_text != text and len(displayed_text) > 3:
+        displayed_text = displayed_text[:-3] + "..."
+
+    rendered = font.render(
+        displayed_text,
+        True,
+        TEXT_COLOR
+    )
+
+    screen.blit(rendered, (x, y))
+
+
+# ==========================================
+# DRAW APPLICATION
 # ==========================================
 
 def draw():
+
+    window_width, window_height = screen.get_size()
 
     screen.fill(BACKGROUND_COLOR)
 
@@ -458,48 +610,69 @@ def draw():
             text,
             text.get_rect(
                 center=(
-                    WINDOW_WIDTH // 2,
-                    WINDOW_HEIGHT // 2
+                    window_width // 2,
+                    window_height // 2
                 )
             )
         )
 
     else:
 
-        # Draw original image
+        # ----------------------------------
+        # DRAW IMAGE
+        # ----------------------------------
+
         screen.blit(
             current_image,
             image_rect
         )
 
-        # Draw remaining mosaic tiles
+        # ----------------------------------
+        # DRAW MOSAIC
+        # ----------------------------------
+
         if not fully_revealed:
-            for tile in remaining_tiles:
+
+            for column, row in remaining_tiles:
+
+                tile_rect = get_tile_rect(
+                    column,
+                    row
+                )
+
                 pygame.draw.rect(
                     screen,
                     MOSAIC_COLOR,
-                    tile
+                    tile_rect
                 )
 
-        # ==================================
+        # ----------------------------------
         # INFORMATION BAR
-        # ==================================
+        # ----------------------------------
 
         pygame.draw.rect(
             screen,
-            (20, 20, 20),
-            (0, 0, WINDOW_WIDTH, 70)
+            BAR_COLOR,
+            (
+                0,
+                0,
+                window_width,
+                INFO_BAR_HEIGHT
+            )
         )
 
         if fully_revealed:
-            tile_info = "FULLY REVEALED"
-        else:
-            tile_info = f"Remaining: {len(remaining_tiles)}"
 
-        # Show the date only after the image is fully revealed
-        if fully_revealed:
+            tile_info = "FULLY REVEALED"
             date_info = f" | Taken: {current_photo_date}"
+
         else:
+
+            tile_info = (
+                f"Remaining: {len(remaining_tiles)}"
+            )
+
+            # Hide capture date until fully revealed
             date_info = ""
 
         info_line1 = (
@@ -507,32 +680,32 @@ def draw():
             f"{tile_info}"
             f"{date_info} | "
             f"Timer: {get_timer_countdown()} | "
-            f"Auto Tiles: {auto_reveal_tiles} (+/-)"
+            f"Auto Tiles: {auto_reveal_tiles}"
         )
 
-        # Second line: Controls
         info_line2 = (
             "SPACE: Reveal/Next | "
             "R: Reveal All | "
             "N: Next | "
             "T: Timer | "
+            "+/-: Auto Tiles | "
+            "F11: Fullscreen | "
             "ESC: Quit"
         )
 
-        text1 = font.render(
+        draw_fitted_text(
             info_line1,
-            True,
-            TEXT_COLOR
+            10,
+            7,
+            window_width - 20
         )
 
-        text2 = font.render(
+        draw_fitted_text(
             info_line2,
-            True,
-            TEXT_COLOR
+            10,
+            35,
+            window_width - 20
         )
-
-        screen.blit(text1, (15, 7))
-        screen.blit(text2, (15, 37))
 
     pygame.display.flip()
 
@@ -550,26 +723,48 @@ while running:
     for event in pygame.event.get():
 
         if event.type == pygame.QUIT:
+
             running = False
+
+        # ----------------------------------
+        # HANDLE WINDOW RESIZING
+        # ----------------------------------
+
+        elif event.type == pygame.VIDEORESIZE:
+
+            if not fullscreen:
+
+                resize_current_image()
+
+        # ----------------------------------
+        # KEYBOARD INPUT
+        # ----------------------------------
 
         elif event.type == pygame.KEYDOWN:
 
-            if event.key == QUIT_KEY:
+            if event.key == pygame.K_ESCAPE:
+
                 running = False
 
-            elif event.key == REVEAL_KEY:
-                if current_image is not None:
-                    reveal_tile()
+            elif event.key == pygame.K_F11:
 
-            elif event.key == REVEAL_ALL_KEY:
-                if current_image is not None:
-                    reveal_entire_image()
+                toggle_fullscreen()
 
-            elif event.key == NEXT_KEY:
+            elif event.key == pygame.K_SPACE:
+
+                reveal_tile()
+
+            elif event.key == pygame.K_r:
+
+                reveal_entire_image()
+
+            elif event.key == pygame.K_n:
+
                 if current_image is not None:
                     load_next_image()
 
-            elif event.key == TIMER_KEY:
+            elif event.key == pygame.K_t:
+
                 toggle_auto_reveal()
 
             elif event.key in (
@@ -577,22 +772,36 @@ while running:
                 pygame.K_EQUALS,
                 pygame.K_KP_PLUS
             ):
+
                 adjust_auto_tiles(1)
 
             elif event.key in (
                 pygame.K_MINUS,
                 pygame.K_KP_MINUS
             ):
+
                 adjust_auto_tiles(-1)
+
+    # Keep the active display dimensions in sync,
+    # including window-manager resize adjustments.
+    if (
+        current_image is not None
+        and image_rect is not None
+    ):
+        available_size = screen.get_size()
+
+        if available_size != getattr(
+            draw,
+            "_last_window_size",
+            None
+        ):
+            resize_current_image()
+            draw._last_window_size = available_size
 
     update_auto_reveal()
 
     draw()
 
     clock.tick(60)
-
-# ==========================================
-# CLEANUP
-# ==========================================
 
 pygame.quit()
