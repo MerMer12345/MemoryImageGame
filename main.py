@@ -2,6 +2,7 @@ import pygame
 import random
 import sys
 import math
+import subprocess
 
 from pathlib import Path
 from datetime import datetime
@@ -10,6 +11,10 @@ from PIL import Image, ImageOps
 # ==========================================
 # CONFIGURATION
 # ==========================================
+
+APP_VERSION = "Version 3.0"
+APP_NAME = "MemoryImageGame"
+DEVELOPER_NAME = "MMGames"
 
 TILE_SIZE_PERCENT = 20
 
@@ -28,16 +33,22 @@ MIN_WINDOW_WIDTH = 320
 MIN_WINDOW_HEIGHT = 240
 
 INFO_BAR_HEIGHT = 65
+ZOOM_FACTOR = 2.0
+PAN_STEP = 30
 
 # Automatic reveal settings
 AUTO_REVEAL_DEFAULT = False
-AUTO_REVEAL_INTERVAL = 5
+AUTO_REVEAL_INTERVAL =3
 AUTO_REVEAL_TILES = 3
+
+AUTO_NEXT_DEFAULT = True
+AUTO_NEXT_DELAY_SECONDS = 5
 
 MIN_AUTO_TILES = 1
 MAX_AUTO_TILES = 100
 
 AUTO_REVEAL_INTERVAL_MS = AUTO_REVEAL_INTERVAL * 1000
+AUTO_NEXT_DELAY_MS = AUTO_NEXT_DELAY_SECONDS * 1000
 
 # Supported formats
 SUPPORTED_FORMATS = {
@@ -53,7 +64,62 @@ if getattr(sys, "frozen", False):
 else:
     APPLICATION_FOLDER = Path(__file__).parent
 
-IMAGE_FOLDER = APPLICATION_FOLDER / "images"
+DEFAULT_IMAGE_FOLDER = APPLICATION_FOLDER / "images"
+
+
+def choose_image_folder():
+    if sys.platform == "darwin":
+        script = (
+            'try\n'
+            'set selectedFolder to choose folder '
+            'with prompt "Bitte waehlen Sie den Ordner mit den Bildern"\n'
+            'return POSIX path of selectedFolder\n'
+            'on error number -128\n'
+            'return ""\n'
+            'end try'
+        )
+
+        try:
+            result = subprocess.run(
+                ["osascript", "-e", script],
+                capture_output=True,
+                text=True,
+                timeout=300
+            )
+            selected_folder = result.stdout.strip()
+            if selected_folder:
+                return Path(selected_folder)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    else:
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+        except ImportError:
+            pass
+        else:
+            try:
+                root = tk.Tk()
+                root.withdraw()
+                root.attributes("-topmost", True)
+
+                selected_folder = filedialog.askdirectory(
+                    title="Bitte waehlen Sie den Ordner mit den Bildern",
+                    initialdir=str(DEFAULT_IMAGE_FOLDER)
+                )
+
+                root.destroy()
+
+                if selected_folder:
+                    return Path(selected_folder)
+            except (RuntimeError, tk.TclError):
+                pass
+
+    return DEFAULT_IMAGE_FOLDER
+
+
+IMAGE_FOLDER = choose_image_folder()
 
 # ==========================================
 # INITIALIZATION
@@ -88,6 +154,10 @@ pygame.display.set_caption("Mosaic Reveal Game")
 pygame.mouse.set_visible(not fullscreen)
 
 clock = pygame.time.Clock()
+pygame.key.set_repeat(150, 50)
+
+info_overlay_visible = False
+info_scroll_offset = 0
 
 font = pygame.font.Font(None, 26)
 
@@ -112,6 +182,8 @@ random.shuffle(images)
 total_images = len(images)
 
 image_number = 0
+image_history = []
+history_index = -1
 
 # Original image at its original resolution
 original_image = None
@@ -135,6 +207,11 @@ remaining_tiles = []
 fully_revealed = False
 
 current_photo_date = "Date unknown"
+current_image_path = None
+current_image_details = []
+zoom_enabled = False
+zoom_offset_x = 0
+zoom_offset_y = 0
 
 # ==========================================
 # TIMER VARIABLES
@@ -142,6 +219,8 @@ current_photo_date = "Date unknown"
 
 auto_reveal_enabled = AUTO_REVEAL_DEFAULT
 auto_reveal_tiles = AUTO_REVEAL_TILES
+auto_next_enabled = AUTO_NEXT_DEFAULT
+fully_revealed_time = None
 
 last_reveal_time = pygame.time.get_ticks()
 
@@ -183,6 +262,147 @@ def get_photo_date(image):
         return "Date unknown"
 
 
+def get_image_details(image_path, pil_image, photo_date):
+
+    exif = pil_image.getexif()
+
+    try:
+        exif_ifd = exif.get_ifd(34665)
+    except (KeyError, OSError, TypeError, ValueError):
+        exif_ifd = {}
+
+    def exif_value(tag_id):
+        value = exif.get(tag_id)
+        if value in (None, ""):
+            value = exif_ifd.get(tag_id)
+        return value
+
+    def exif_text(tag_id, suffix=""):
+        value = exif_value(tag_id)
+        if value in (None, ""):
+            return ""
+        if isinstance(value, bytes):
+            value = value.decode("utf-8", errors="ignore").strip("\x00 ")
+        else:
+            value = str(value).strip()
+        return f"{value}{suffix}" if value else ""
+
+    def rational_text(tag_id, suffix):
+        value = exif_value(tag_id)
+        if value is None:
+            return ""
+        try:
+            numerator = getattr(value, "numerator", None)
+            denominator = getattr(value, "denominator", None)
+            if numerator is not None and denominator:
+                result = numerator / denominator
+            else:
+                result = float(value)
+            return f"{result:.1f}{suffix}"
+        except (TypeError, ValueError, ZeroDivisionError):
+            return exif_text(tag_id, suffix)
+
+    exif_make = exif_text(271)
+    exif_model = exif_text(272)
+    camera_software = exif_text(305)
+    orientation = exif_text(274)
+    original_datetime = exif_text(36867)
+    digitized_datetime = exif_text(36868)
+    exposure_time = rational_text(33434, " s")
+    aperture = rational_text(33437, "")
+    iso = exif_text(34855)
+    focal_length = rational_text(37386, " mm")
+    focal_length_35mm = exif_text(41989, " mm")
+    lens_make = exif_text(42035)
+    lens_model = exif_text(42036)
+    exposure_program = exif_text(34850)
+    metering_mode = exif_text(37383)
+    flash = exif_text(37385)
+    white_balance = exif_text(41987)
+
+    gps_text = ""
+    try:
+        gps = exif.get_ifd(34853)
+
+        latitude = gps.get(2)
+        latitude_ref = gps.get(1)
+        longitude = gps.get(4)
+        longitude_ref = gps.get(3)
+
+        def to_decimal(parts, reference):
+            if not parts or len(parts) < 3:
+                return None
+            degrees = float(parts[0])
+            minutes = float(parts[1])
+            seconds = float(parts[2])
+            result = degrees + minutes / 60 + seconds / 3600
+            if reference in ("S", "W"):
+                result = -result
+            return result
+
+        latitude_value = to_decimal(latitude, latitude_ref)
+        longitude_value = to_decimal(longitude, longitude_ref)
+        if latitude_value is not None and longitude_value is not None:
+            gps_text = (
+                f"{latitude_value:.6f}, {longitude_value:.6f}"
+            )
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        gps_text = ""
+
+    try:
+        file_size = image_path.stat().st_size
+        if file_size >= 1024 * 1024:
+            size_text = f"{file_size / (1024 * 1024):.1f} MB"
+        else:
+            size_text = f"{file_size / 1024:.1f} KB"
+    except OSError:
+        size_text = "Unbekannt"
+
+    camera = " / ".join(
+        value for value in (exif_make, exif_model) if value
+    )
+    lens = " / ".join(
+        value for value in (lens_make, lens_model) if value
+    )
+
+    details = [
+        ("Dateiname", image_path.name),
+        ("Pfad", str(image_path)),
+        ("Format", pil_image.format or "Unbekannt"),
+        ("Aufloesung", f"{pil_image.width} x {pil_image.height} Pixel"),
+        ("Dateigroesse", size_text),
+        ("Aufnahmedatum", photo_date),
+        ("Kamera", camera or "Unbekannt"),
+        ("Gefundene EXIF-Tags", str(len(exif))),
+    ]
+
+    optional_details = [
+        ("Originaldatum", original_datetime),
+        ("Digitalisiert", digitized_datetime),
+        ("Software", camera_software),
+        ("Ausrichtung", orientation),
+        ("Belichtungszeit", exposure_time),
+        ("Blende", f"f/{aperture}" if aperture else ""),
+        ("ISO", iso),
+        ("Brennweite", focal_length),
+        ("Brennweite 35 mm", focal_length_35mm),
+        ("Objektiv", lens),
+        ("Belichtungsprogramm", exposure_program),
+        ("Messverfahren", metering_mode),
+        ("Blitz", flash),
+        ("Weissabgleich", white_balance),
+        ("GPS-Koordinaten", gps_text),
+    ]
+
+    details.extend(
+        (label, value)
+        for label, value in optional_details
+        if value
+    )
+
+    return details
+
+
 # ==========================================
 # RESET TIMER
 # ==========================================
@@ -202,6 +422,8 @@ def resize_current_image():
 
     global current_image
     global image_rect
+    global zoom_offset_x
+    global zoom_offset_y
 
     if original_image is None:
         return
@@ -223,6 +445,9 @@ def resize_current_image():
         available_width / original_width,
         available_height / original_height
     )
+
+    if zoom_enabled:
+        scale *= ZOOM_FACTOR
 
     new_width = max(
         1,
@@ -246,6 +471,42 @@ def resize_current_image():
         center=(
             window_width // 2,
             INFO_BAR_HEIGHT + available_height // 2
+        )
+    )
+
+    image_rect.x += zoom_offset_x
+    image_rect.y += zoom_offset_y
+
+    if image_rect.width > available_width:
+        image_rect.x = max(
+            window_width - image_rect.width,
+            min(0, image_rect.x)
+        )
+    else:
+        image_rect.x = (
+            window_width - image_rect.width
+        ) // 2
+
+    if image_rect.height > available_height:
+        image_rect.y = max(
+            window_height - image_rect.height,
+            min(INFO_BAR_HEIGHT, image_rect.y)
+        )
+    else:
+        image_rect.y = (
+            INFO_BAR_HEIGHT
+            + (available_height - image_rect.height) // 2
+        )
+
+    zoom_offset_x = (
+        image_rect.x
+        - (window_width - image_rect.width) // 2
+    )
+    zoom_offset_y = (
+        image_rect.y
+        - (
+            INFO_BAR_HEIGHT
+            + (available_height - image_rect.height) // 2
         )
     )
 
@@ -303,71 +564,126 @@ def get_tile_rect(column, row):
 # LOAD NEXT IMAGE
 # ==========================================
 
-def load_next_image():
+def load_image_path(image_path):
 
     global original_image
     global current_image
     global image_rect
-    global image_number
     global current_photo_date
     global fully_revealed
     global remaining_tiles
+    global current_image_path
+    global current_image_details
+    global zoom_enabled
+    global zoom_offset_x
+    global zoom_offset_y
+    global fully_revealed_time
 
     fully_revealed = False
+    fully_revealed_time = None
+    zoom_enabled = False
+    zoom_offset_x = 0
+    zoom_offset_y = 0
 
     reset_timer()
 
-    while images:
+    try:
 
-        image_path = images.pop()
+        with Image.open(image_path) as pil_image:
 
-        try:
-
-            with Image.open(image_path) as pil_image:
-
-                photo_date = get_photo_date(pil_image)
-
-                corrected_image = ImageOps.exif_transpose(
-                    pil_image
-                ).convert("RGB")
-
-                image = pygame.image.fromstring(
-                    corrected_image.tobytes(),
-                    corrected_image.size,
-                    "RGB"
-                ).convert()
-
-        except (OSError, ValueError, pygame.error):
-
-            print(
-                f"Could not load: {image_path}"
+            photo_date = get_photo_date(pil_image)
+            image_details = get_image_details(
+                image_path,
+                pil_image,
+                photo_date
             )
 
-            continue
+            corrected_image = ImageOps.exif_transpose(
+                pil_image
+            ).convert("RGB")
 
-        original_image = image
-        current_photo_date = photo_date
+            image = pygame.image.fromstring(
+                corrected_image.tobytes(),
+                corrected_image.size,
+                "RGB"
+            ).convert()
 
-        image_number += 1
-
-        # Resize for the current window
-        resize_current_image()
-
-        # Create a fresh mosaic
-        generate_mosaic()
+    except (OSError, ValueError, pygame.error):
 
         print(
-            f"Image {image_number}/{total_images}: "
-            f"{image_path.name}"
+            f"Could not load: {image_path}"
         )
 
-        return True
+        return False
+
+    original_image = image
+    current_photo_date = photo_date
+    current_image_path = image_path
+    current_image_details = image_details
+
+    resize_current_image()
+    generate_mosaic()
+
+    return True
+
+
+def load_next_image():
+
+    global image_number
+    global history_index
+    global original_image
+    global current_image
+    global image_rect
+    global remaining_tiles
+
+    if history_index + 1 < len(image_history):
+        history_index += 1
+        image_number = history_index + 1
+        if load_image_path(image_history[history_index]):
+            print(
+                f"Image {image_number}/{total_images}: "
+                f"{image_history[history_index].name}"
+            )
+            return True
+        return False
+
+    while images:
+        image_path = images.pop()
+
+        if load_image_path(image_path):
+            image_history.append(image_path)
+            history_index = len(image_history) - 1
+            image_number = history_index + 1
+            print(
+                f"Image {image_number}/{total_images}: "
+                f"{image_path.name}"
+            )
+            return True
 
     original_image = None
     current_image = None
     image_rect = None
     remaining_tiles = []
 
+    return False
+
+
+def load_previous_image():
+
+    global history_index
+    global image_number
+
+    if history_index <= 0:
+        return False
+
+    history_index -= 1
+    image_number = history_index + 1
+    if load_image_path(image_history[history_index]):
+        print(
+            f"Image {image_number}/{total_images}: "
+            f"{image_history[history_index].name}"
+        )
+        return True
     return False
 
 
@@ -404,10 +720,12 @@ def reveal_tile():
 def set_fully_revealed():
 
     global fully_revealed
+    global fully_revealed_time
 
     remaining_tiles.clear()
 
     fully_revealed = True
+    fully_revealed_time = pygame.time.get_ticks()
 
     reset_timer()
 
@@ -433,6 +751,17 @@ def toggle_auto_reveal():
     reset_timer()
 
 
+def toggle_auto_next():
+
+    global auto_next_enabled
+    global fully_revealed_time
+
+    auto_next_enabled = not auto_next_enabled
+
+    if auto_next_enabled and fully_revealed:
+        fully_revealed_time = pygame.time.get_ticks()
+
+
 def adjust_auto_tiles(amount):
 
     global auto_reveal_tiles
@@ -444,6 +773,31 @@ def adjust_auto_tiles(amount):
             auto_reveal_tiles + amount
         )
     )
+
+
+def toggle_zoom():
+
+    global zoom_enabled
+    global zoom_offset_x
+    global zoom_offset_y
+
+    zoom_offset_x = 0
+    zoom_offset_y = 0
+    zoom_enabled = not zoom_enabled
+    resize_current_image()
+
+
+def pan_zoom(delta_x, delta_y):
+
+    global zoom_offset_x
+    global zoom_offset_y
+
+    if not zoom_enabled or current_image is None:
+        return
+
+    zoom_offset_x += delta_x
+    zoom_offset_y += delta_y
+    resize_current_image()
 
 
 # ==========================================
@@ -482,6 +836,20 @@ def update_auto_reveal():
             set_fully_revealed()
 
 
+def update_auto_next():
+
+    if not auto_next_enabled or not fully_revealed:
+        return
+
+    if current_image is None or fully_revealed_time is None:
+        return
+
+    elapsed = pygame.time.get_ticks() - fully_revealed_time
+
+    if elapsed >= AUTO_NEXT_DELAY_MS:
+        load_next_image()
+
+
 # ==========================================
 # TIMER COUNTDOWN
 # ==========================================
@@ -510,6 +878,24 @@ def get_timer_countdown():
     remaining_seconds = (
         remaining_ms + 999
     ) // 1000
+
+    return f"{remaining_seconds}s"
+
+
+def get_auto_next_countdown():
+
+    if not auto_next_enabled:
+        return "OFF"
+
+    if not fully_revealed or fully_revealed_time is None:
+        return "--"
+
+    remaining_ms = max(
+        0,
+        AUTO_NEXT_DELAY_MS
+        - (pygame.time.get_ticks() - fully_revealed_time)
+    )
+    remaining_seconds = (remaining_ms + 999) // 1000
 
     return f"{remaining_seconds}s"
 
@@ -596,7 +982,7 @@ def draw():
     if current_image is None:
 
         if total_images == 0:
-            message = "No images found in the images folder!"
+            message = f"No supported images found in: {IMAGE_FOLDER}"
         else:
             message = "All images have been shown!"
 
@@ -680,14 +1066,20 @@ def draw():
             f"{tile_info}"
             f"{date_info} | "
             f"Timer: {get_timer_countdown()} | "
-            f"Auto Tiles: {auto_reveal_tiles}"
+            f"Auto Tiles: {auto_reveal_tiles} | "
+            f"Auto Next: {get_auto_next_countdown()}"
         )
 
         info_line2 = (
             "SPACE: Reveal/Next | "
             "R: Reveal All | "
             "N: Next | "
+            f"Z: Zoom ({'ON' if zoom_enabled else 'OFF'}) | "
+            "Links: Vorheriges Bild | "
+            "Oben/Unten/Rechts: Ausschnitt | "
+            "I: Bildinfos | "
             "T: Timer | "
+            "C: Auto Next | "
             "+/-: Auto Tiles | "
             "F11: Fullscreen | "
             "ESC: Quit"
@@ -697,17 +1089,146 @@ def draw():
             info_line1,
             10,
             7,
-            window_width - 20
+            max(
+                1,
+                window_width - 260
+            )
         )
 
         draw_fitted_text(
             info_line2,
             10,
             35,
-            window_width - 20
+            max(
+                1,
+                window_width - 260
+            )
         )
 
+    app_name_text = font.render(
+        APP_NAME,
+        True,
+        TEXT_COLOR
+    )
+    app_name_rect = app_name_text.get_rect(
+        top=7,
+        right=window_width - 10
+    )
+    screen.blit(
+        app_name_text,
+        app_name_rect
+    )
+
+    developer_text = font.render(
+        f"{DEVELOPER_NAME} | {APP_VERSION}",
+        True,
+        TEXT_COLOR
+    )
+    developer_rect = developer_text.get_rect(
+        top=35,
+        right=window_width - 10
+    )
+    screen.blit(
+        developer_text,
+        developer_rect
+    )
+
+    draw_info_overlay()
     pygame.display.flip()
+
+
+# ==========================================
+# DRAW INFORMATION OVERLAY
+# ==========================================
+
+def draw_info_overlay():
+
+    if not info_overlay_visible:
+        return
+
+    window_width, window_height = screen.get_size()
+    panel_width = max(1, min(980, window_width - 40))
+    panel_height = max(1, min(700, window_height - 40))
+    info_surface = pygame.Surface((panel_width, panel_height))
+
+    info_surface.fill(BAR_COLOR)
+
+    title = font.render(
+        "Weitere Bildinformationen",
+        True,
+        TEXT_COLOR
+    )
+    info_surface.blit(title, title.get_rect(topleft=(20, 15)))
+
+    y = 55 - info_scroll_offset
+
+    if current_image is None:
+        lines = [("Status", "Kein Bild geladen")]
+    else:
+        lines = current_image_details
+
+    for label, value in lines:
+        label_text = font.render(
+            f"{label}:",
+            True,
+            TEXT_COLOR
+        )
+        info_surface.blit(
+            label_text,
+            label_text.get_rect(topleft=(20, y))
+        )
+
+        value = str(value)
+        max_value_width = max(1, info_surface.get_width() - 230)
+        remaining = value
+        while remaining:
+            cut_at = len(remaining)
+            while (
+                cut_at > 1
+                and font.size(remaining[:cut_at])[0] > max_value_width
+            ):
+                cut_at -= 1
+
+            if cut_at < len(remaining):
+                break_at = remaining.rfind(" ", 0, cut_at)
+                if break_at > 0:
+                    cut_at = break_at
+
+            value_text = font.render(
+                remaining[:cut_at].strip(),
+                True,
+                TEXT_COLOR
+            )
+            info_surface.blit(
+                value_text,
+                value_text.get_rect(topleft=(210, y))
+            )
+            y += 34
+            remaining = remaining[cut_at:].strip()
+
+        y += 4
+
+    y += 12
+    hint = font.render(
+        "Taste I: Zurueck zum Bild",
+        True,
+        TEXT_COLOR
+    )
+    info_surface.blit(hint, hint.get_rect(topleft=(20, y)))
+    panel_rect = info_surface.get_rect(
+        center=(window_width // 2, window_height // 2)
+    )
+    screen.blit(info_surface, panel_rect)
+
+
+def toggle_info_overlay():
+
+    global info_overlay_visible
+    global info_scroll_offset
+
+    if not info_overlay_visible:
+        info_scroll_offset = 0
+    info_overlay_visible = not info_overlay_visible
 
 
 # ==========================================
@@ -725,6 +1246,17 @@ while running:
         if event.type == pygame.QUIT:
 
             running = False
+
+        elif event.type == pygame.MOUSEWHEEL:
+
+            if info_overlay_visible:
+                info_scroll_offset = max(
+                    0,
+                    min(
+                        700,
+                        info_scroll_offset - event.y * 40
+                    )
+                )
 
         # ----------------------------------
         # HANDLE WINDOW RESIZING
@@ -763,9 +1295,37 @@ while running:
                 if current_image is not None:
                     load_next_image()
 
+            elif event.key == pygame.K_z:
+
+                toggle_zoom()
+
+            elif event.key == pygame.K_i:
+
+                toggle_info_overlay()
+
+            elif event.key == pygame.K_LEFT:
+
+                load_previous_image()
+
+            elif event.key == pygame.K_RIGHT:
+
+                pan_zoom(-PAN_STEP, 0)
+
+            elif event.key == pygame.K_UP:
+
+                pan_zoom(0, PAN_STEP)
+
+            elif event.key == pygame.K_DOWN:
+
+                pan_zoom(0, -PAN_STEP)
+
             elif event.key == pygame.K_t:
 
                 toggle_auto_reveal()
+
+            elif event.key == pygame.K_c:
+
+                toggle_auto_next()
 
             elif event.key in (
                 pygame.K_PLUS,
@@ -799,6 +1359,7 @@ while running:
             draw._last_window_size = available_size
 
     update_auto_reveal()
+    update_auto_next()
 
     draw()
 
